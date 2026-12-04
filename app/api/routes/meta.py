@@ -8,6 +8,6 @@ router = APIRouter(prefix="/meta", tags=["Meta"])
 @router.get("/recommendations/{steam_id}", response_model=MetaRecommendationsResponse)
 async def get_meta_recommendations(
     steam_id: int,
-    role: PlayerRole = Query(..., description="Оберіть позицію (pos1 - pos5)"),
+    role: PlayerRole = Query(...),
 ):
     return await meta_service.get_recommendations(steam_id, role)

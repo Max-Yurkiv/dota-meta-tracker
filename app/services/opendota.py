@@ -39,7 +39,6 @@ class OpenDotaService:
         account_id = self.normalize_account_id(steam_id)
         cache_key = f"player:profile:{account_id}"
 
-        # 1. Пробуємо дістати профіль із Redis
         try:
             cached_data = await redis_client.get(cache_key)
             if cached_data:
@@ -49,13 +48,12 @@ class OpenDotaService:
         except RedisError:
             pass
 
-        # 2. Запит в OpenDota
         url = f"{settings.OPENDOTA_BASE_URL}/players/{account_id}"
         async with httpx.AsyncClient() as client:
             response = await client.get(url)
 
         if response.status_code != 200:
-            raise HTTPException(status_code=502, detail="Помилка при зверненні до OpenDota API")
+            raise HTTPException(status_code=502, detail="OpenDota API error")
 
         data = response.json()
         profile = data.get("profile")
@@ -63,7 +61,7 @@ class OpenDotaService:
         if not profile:
             raise HTTPException(
                 status_code=404,
-                detail="Профіль не знайдено або у гравця закрита історія матчів",
+                detail="Player profile not found or match history is private",
             )
 
         player = PlayerProfileResponse(
@@ -75,7 +73,6 @@ class OpenDotaService:
             from_cache=False,
         )
 
-        # 3. Зберігаємо результат у Redis
         try:
             await redis_client.setex(
                 cache_key,

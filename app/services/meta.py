@@ -12,19 +12,49 @@ from app.schemas.meta import (
 )
 from app.services.opendota import opendota_service
 
-ROLE_TAGS: dict[PlayerRole, set[str]] = {
-    PlayerRole.pos1: {"Carry"},
-    PlayerRole.pos2: {"Nuker", "Escape"},
-    PlayerRole.pos3: {"Durable", "Initiator"},
-    PlayerRole.pos4: {"Support", "Disabler"},
-    PlayerRole.pos5: {"Support"},
+STRATZ_POSITIONS: dict[PlayerRole, str] = {
+    PlayerRole.pos1: "POSITION_1",
+    PlayerRole.pos2: "POSITION_2",
+    PlayerRole.pos3: "POSITION_3",
+    PlayerRole.pos4: "POSITION_4",
+    PlayerRole.pos5: "POSITION_5",
 }
 
 
+STRATZ_BRACKETS: dict[int, str] = {
+    1: "HERALD",
+    2: "GUARDIAN",
+    3: "CRUSADER",
+    4: "ARCHON",
+    5: "LEGEND",
+    6: "ANCIENT",
+    7: "DIVINE",
+    8: "IMMORTAL",
+}
+
+STRATZ_META_QUERY = """
+query ($bracket: RankBracket!, $position: MatchPlayerPositionType!) {
+  heroStats {
+    winWeek(take: 1, bracketIds: [$bracket], positionIds: [$position]) {
+      heroId
+      matchCount
+      winCount
+    }
+  }
+  constants {
+    heroes {
+      id
+      displayName
+      shortName
+    }
+  }
+}
+"""
+
+
 class MetaService:
-    async def get_hero_stats(self) -> list[dict]:
-        """Повертає статистику всіх героїв (із кешу Redis або OpenDota)."""
-        cache_key = "meta:hero_stats"
+    async def fetch_stratz_meta(self, bracket: int, role: PlayerRole) -> dict:
+        cache_key = f"meta:stratz:{bracket}:{role.value}"
 
         try:
             cached = await redis_client.get(cache_key)
@@ -33,28 +63,57 @@ class MetaService:
         except RedisError:
             pass
 
-        url = f"{settings.OPENDOTA_BASE_URL}/heroStats"
-        async with httpx.AsyncClient() as client:
-            response = await client.get(url)
+        if not settings.STRATZ_API_TOKEN:
+            raise HTTPException(
+                status_code=500,
+                detail="STRATZ_API_TOKEN is not configured",
+            )
+
+        headers = {
+            "Authorization": f"Bearer {settings.STRATZ_API_TOKEN}",
+            "User-Agent": "STRATZ_API",
+            "Content-Type": "application/json",
+        }
+        payload = {
+            "query": STRATZ_META_QUERY,
+            "variables": {
+                "bracket": STRATZ_BRACKETS[bracket],
+                "position": STRATZ_POSITIONS[role],
+            },
+        }
+
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            response = await client.post(
+                settings.STRATZ_API_URL,
+                json=payload,
+                headers=headers,
+            )
 
         if response.status_code != 200:
             raise HTTPException(
                 status_code=502,
-                detail="Не вдалося отримати статистику героїв із OpenDota",
+                detail=f"STRATZ API error (status {response.status_code})",
             )
 
-        stats = response.json()
+        data = response.json()
+        if "errors" in data:
+            raise HTTPException(
+                status_code=502,
+                detail=f"STRATZ GraphQL error: {data['errors'][0].get('message')}",
+            )
+
+        result_data = data["data"]
 
         try:
             await redis_client.setex(
                 cache_key,
                 settings.HERO_STATS_CACHE_TTL,
-                json.dumps(stats),
+                json.dumps(result_data),
             )
         except RedisError:
             pass
 
-        return stats
+        return result_data
 
     async def get_recommendations(
         self,
@@ -63,34 +122,36 @@ class MetaService:
         limit: int = 5,
     ) -> MetaRecommendationsResponse:
         player = await opendota_service.get_player_profile(steam_id)
-
         bracket = (player.rank_tier // 10) if player.rank_tier else 4
         bracket = max(1, min(8, bracket))
 
-        pick_key = f"{bracket}_pick"
-        win_key = f"{bracket}_win"
-        required_tags = ROLE_TAGS[role]
+        stratz_data = await self.fetch_stratz_meta(bracket, role)
 
-        hero_stats = await self.get_hero_stats()
+        heroes_map = {
+            h["id"]: h for h in stratz_data["constants"]["heroes"]
+        }
+        win_week = stratz_data["heroStats"]["winWeek"]
+
         recommendations: list[HeroRecommendation] = []
+        for entry in win_week:
+            picks = entry.get("matchCount", 0)
+            wins = entry.get("winCount", 0)
 
-        for hero in hero_stats:
-            hero_roles = set(hero.get("roles", []))
-            if not hero_roles.intersection(required_tags):
+            if picks < 200:
                 continue
 
-            picks = hero.get(pick_key, 0)
-            wins = hero.get(win_key, 0)
-
-            if picks < 50:
+            hero_info = heroes_map.get(entry["heroId"])
+            if not hero_info:
                 continue
 
+            short_name = hero_info["shortName"]
             winrate = round((wins / picks) * 100, 2)
+
             recommendations.append(
                 HeroRecommendation(
-                    hero_id=hero["id"],
-                    name=hero["localized_name"],
-                    image=f"{settings.OPENDOTA_CDN_URL}{hero.get('img', '')}",
+                    hero_id=entry["heroId"],
+                    name=hero_info["displayName"],
+                    image=f"{settings.OPENDOTA_CDN_URL}/apps/dota2/images/dota_react/heroes/{short_name}.png",
                     picks=picks,
                     wins=wins,
                     winrate=winrate,
